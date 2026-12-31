@@ -1,0 +1,16 @@
+{
+  "name": "Niva — Life, handled.",
+  "short_name": "Niva",
+  "description": "Share any bill, notice, or screenshot with Niva. Extract key details locally and never miss what matters.",
+  "start_url": "/home",
+  "display": "standalone",
+  "background_color": "#fafaf9",
+  "theme_color": "#0f766e",
+  "icons": [
+    {
+      "src": "/favicon.ico",
+      "sizes": "64x64 32x32 24x24 16x16",
+      "type": "image/x-icon"
+    }
+  ]
+}
