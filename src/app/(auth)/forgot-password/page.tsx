@@ -2,9 +2,10 @@
 
 import Link from "next/link";
 import { useState } from "react";
+import { sendPasswordResetEmail } from "firebase/auth";
 import { toast } from "sonner";
 import { CheckCircle2, Loader2 } from "lucide-react";
-import { createBrowserSupabaseClient } from "@/lib/supabase/client";
+import { auth } from "@/lib/firebase/client";
 
 export default function ForgotPasswordPage() {
   const [email, setEmail] = useState("");
@@ -15,17 +16,10 @@ export default function ForgotPasswordPage() {
     e.preventDefault();
     setLoading(true);
     try {
-      const supabase = createBrowserSupabaseClient();
-      const { error } = await supabase.auth.resetPasswordForEmail(email.trim(), {
-        redirectTo: `${window.location.origin}/auth/callback?next=/reset-password`,
-      });
-      if (error) {
-        toast.error(error.message);
-        return;
-      }
+      await sendPasswordResetEmail(auth, email.trim());
       setSent(true);
     } catch {
-      toast.error("Could not send reset email.");
+      toast.error("Could not send reset email. Please check the address.");
     } finally {
       setLoading(false);
     }
@@ -51,7 +45,7 @@ export default function ForgotPasswordPage() {
     <div>
       <h1 className="text-xl font-semibold tracking-tight">Reset your password</h1>
       <p className="mt-1 text-sm text-[var(--muted-foreground)]">
-        Enter your email and we&apos;ll send you a secure reset link.
+        Enter your email and we&apos;ll send you a Firebase password reset link.
       </p>
       <form onSubmit={handleSubmit} className="mt-6 space-y-4">
         <div>

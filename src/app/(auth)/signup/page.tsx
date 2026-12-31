@@ -3,17 +3,18 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { createUserWithEmailAndPassword, updateProfile } from "firebase/auth";
 import { toast } from "sonner";
-import { CheckCircle2, Loader2 } from "lucide-react";
-import { createBrowserSupabaseClient } from "@/lib/supabase/client";
+import { Loader2 } from "lucide-react";
+import { GoogleSignInButton } from "@/components/auth/google-sign-in-button";
+import { auth } from "@/lib/firebase/client";
 
 export default function SignupPage() {
+  const router = useRouter();
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
-  const [sentEmail, setSentEmail] = useState(false);
-  const router = useRouter();
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -23,50 +24,33 @@ export default function SignupPage() {
     }
     setLoading(true);
     try {
-      const supabase = createBrowserSupabaseClient();
-      const { data, error } = await supabase.auth.signUp({
-        email: email.trim(),
-        password,
-        options: {
-          data: { full_name: fullName.trim() },
-          emailRedirectTo: `${window.location.origin}/auth/callback?next=/home`,
-        },
+      const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
+      if (fullName.trim()) {
+        await updateProfile(cred.user, { displayName: fullName.trim() });
+      }
+      const idToken = await cred.user.getIdToken(true);
+      const res = await fetch("/api/auth/session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ idToken }),
       });
-      if (error) {
-        toast.error(error.message);
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        toast.error(err.error ?? "Account created, but session could not start.");
         return;
       }
-      if (data.session) {
-        router.push("/home");
+      router.replace("/home");
+      router.refresh();
+    } catch (err: unknown) {
+      const code = (err as { code?: string })?.code ?? "";
+      if (code === "auth/email-already-in-use") {
+        toast.error("An account with this email already exists.");
         return;
       }
-      setSentEmail(true);
-    } catch {
       toast.error("Unable to create account right now.");
     } finally {
       setLoading(false);
     }
-  }
-
-  if (sentEmail) {
-    return (
-      <div className="text-center">
-        <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[var(--accent)]">
-          <CheckCircle2 className="h-6 w-6" />
-        </div>
-        <h1 className="mt-4 text-xl font-semibold">Check your email</h1>
-        <p className="mt-2 text-sm text-[var(--muted-foreground)]">
-          We sent a confirmation link to <span className="font-medium text-[var(--foreground)]">{email}</span>.
-          Open it to activate your Niva account.
-        </p>
-        <Link
-          href="/login"
-          className="mt-6 inline-block text-sm font-medium text-[var(--accent)] hover:underline"
-        >
-          Back to login
-        </Link>
-      </div>
-    );
   }
 
   return (
@@ -76,7 +60,17 @@ export default function SignupPage() {
         Free forever for local OCR capture and everyday reminders.
       </p>
 
-      <form onSubmit={handleSubmit} className="mt-6 space-y-4">
+      <div className="mt-6">
+        <GoogleSignInButton label="Sign up with Google" />
+      </div>
+
+      <div className="my-5 flex items-center gap-3">
+        <div className="h-px flex-1 bg-[var(--border)]" />
+        <span className="text-xs text-[var(--muted-foreground)]">or with email</span>
+        <div className="h-px flex-1 bg-[var(--border)]" />
+      </div>
+
+      <form onSubmit={handleSubmit} className="space-y-4">
         <div>
           <label htmlFor="fullName" className="block text-sm font-medium">
             Full name

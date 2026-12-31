@@ -1,10 +1,12 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { updatePassword } from "firebase/auth";
 import { toast } from "sonner";
 import { Loader2 } from "lucide-react";
-import { createBrowserSupabaseClient } from "@/lib/supabase/client";
+import { auth } from "@/lib/firebase/client";
 
 export default function ResetPasswordPage() {
   const router = useRouter();
@@ -17,18 +19,17 @@ export default function ResetPasswordPage() {
       toast.error("Password must be at least 8 characters.");
       return;
     }
+    if (!auth.currentUser) {
+      toast.error("Please open the reset link sent to your email.");
+      return;
+    }
     setLoading(true);
     try {
-      const supabase = createBrowserSupabaseClient();
-      const { error } = await supabase.auth.updateUser({ password });
-      if (error) {
-        toast.error(error.message);
-        return;
-      }
+      await updatePassword(auth.currentUser, password);
       toast.success("Password updated.");
       router.replace("/home");
     } catch {
-      toast.error("Could not update password.");
+      toast.error("Could not update password. Please sign in again.");
     } finally {
       setLoading(false);
     }
@@ -64,6 +65,11 @@ export default function ResetPasswordPage() {
           Update password
         </button>
       </form>
+      <p className="mt-6 text-center text-sm text-[var(--muted-foreground)]">
+        <Link href="/login" className="font-medium text-[var(--accent)] hover:underline">
+          Back to login
+        </Link>
+      </p>
     </div>
   );
 }

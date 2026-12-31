@@ -1,60 +1,38 @@
-import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 
 const PROTECTED_PREFIXES = ["/home", "/capture", "/inbox", "/items", "/settings"];
 const AUTH_PATHS = ["/login", "/signup", "/forgot-password"];
+const SESSION_COOKIE_NAME = "niva_session";
 
-export async function proxy(request: NextRequest) {
-  let supabaseResponse = NextResponse.next({ request });
-
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-  if (!supabaseUrl || !supabaseAnonKey) {
-    return supabaseResponse;
-  }
-
-  const supabase = createServerClient(supabaseUrl, supabaseAnonKey, {
-    cookies: {
-      getAll() {
-        return request.cookies.getAll();
-      },
-      setAll(cookiesToSet) {
-        for (const { name, value } of cookiesToSet) {
-          request.cookies.set(name, value);
-        }
-        supabaseResponse = NextResponse.next({ request });
-        for (const { name, value, options } of cookiesToSet) {
-          supabaseResponse.cookies.set(name, value, options);
-        }
-      },
-    },
-  });
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-
+/**
+ * Optimistic Next.js 16 Proxy guard based on session cookie presence.
+ * Real cryptographic verification runs in Server Components & API routes via
+ * Firebase Admin `verifySessionCookie(cookie, true)`.
+ */
+export function proxy(request: NextRequest) {
+  const hasCookie = Boolean(request.cookies.get(SESSION_COOKIE_NAME)?.value);
   const pathname = request.nextUrl.pathname;
+
   const isProtected = PROTECTED_PREFIXES.some(
     (p) => pathname === p || pathname.startsWith(`${p}/`)
   );
   const isAuthPage = AUTH_PATHS.some((p) => pathname === p);
 
-  if (!user && isProtected) {
+  if (!hasCookie && isProtected) {
     const loginUrl = request.nextUrl.clone();
     loginUrl.pathname = "/login";
     loginUrl.searchParams.set("next", pathname);
     return NextResponse.redirect(loginUrl);
   }
 
-  if (user && isAuthPage) {
+  if (hasCookie && isAuthPage) {
     const homeUrl = request.nextUrl.clone();
     homeUrl.pathname = "/home";
     homeUrl.search = "";
     return NextResponse.redirect(homeUrl);
   }
 
-  return supabaseResponse;
+  return NextResponse.next();
 }
 
 export const config = {

@@ -1,8 +1,10 @@
 import Link from "next/link";
+import { redirect } from "next/navigation";
 import { AlertCircle, CheckCircle2, Clock, FileText } from "lucide-react";
 import { DEFAULT_TIMEZONE } from "@/lib/constants";
+import { getAdminDb } from "@/lib/firebase/admin";
+import { ensureUserProfile, getServerUser } from "@/lib/firebase/server-auth";
 import { formatDateTime } from "@/lib/format";
-import { createServerSupabaseClient } from "@/lib/supabase/server";
 
 const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
   uploaded: { label: "Uploaded", cls: "bg-[#f5f5f4] text-[#52525b]" },
@@ -15,22 +17,19 @@ const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
 };
 
 export default async function InboxPage() {
-  const supabase = await createServerSupabaseClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getServerUser();
+  if (!user) redirect("/login");
 
-  const [{ data: profile }, { data: items }] = await Promise.all([
-    supabase.from("profiles").select("timezone").eq("id", user!.id).maybeSingle(),
-    supabase
-      .from("items")
-      .select("id, title, status, created_at")
-      .eq("user_id", user!.id)
-      .order("created_at", { ascending: false })
-      .limit(50),
+  const db = getAdminDb();
+  const [profile, itemsSnap] = await Promise.all([
+    ensureUserProfile(user),
+    db.collection("items").where("user_id", "==", user.uid).limit(50).get(),
   ]);
 
-  const timeZone = profile?.timezone ?? DEFAULT_TIMEZONE;
+  const timeZone = String(profile.timezone ?? DEFAULT_TIMEZONE);
+  const items = itemsSnap.docs
+    .map((d) => d.data() as { id: string; title: string | null; status: string; created_at: string })
+    .sort((a, b) => b.created_at.localeCompare(a.created_at));
 
   return (
     <div className="space-y-6">
@@ -49,7 +48,7 @@ export default async function InboxPage() {
         </Link>
       </div>
 
-      {!items || items.length === 0 ? (
+      {items.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-[var(--border)] bg-[var(--surface)] px-6 py-12 text-center">
           <FileText className="mx-auto h-9 w-9 text-[var(--muted-foreground)]/60" />
           <p className="mt-3 text-sm font-medium">Your inbox is empty</p>
@@ -73,7 +72,7 @@ export default async function InboxPage() {
                 href={`/items/${item.id}`}
                 className="flex items-center justify-between gap-4 px-4 py-3.5 transition hover:bg-[var(--surface-muted)]"
               >
-                <div className="flex items-center gap-3 min-w-0">
+                <div className="flex min-w-0 items-center gap-3">
                   <Icon className="h-4 w-4 shrink-0 text-[var(--muted-foreground)]" />
                   <div className="min-w-0">
                     <p className="truncate text-sm font-medium">

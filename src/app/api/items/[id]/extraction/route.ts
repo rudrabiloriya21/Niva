@@ -1,10 +1,9 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { ITEM_CATEGORIES } from "@/lib/constants";
+import { getAdminDb } from "@/lib/firebase/admin";
+import { getServerUser } from "@/lib/firebase/server-auth";
 import { isValidCalendarDate } from "@/lib/format";
-import { createServerSupabaseClient } from "@/lib/supabase/server";
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const nullableDate = z
   .string()
@@ -37,14 +36,7 @@ export async function PATCH(
   context: { params: Promise<{ id: string }> }
 ) {
   const { id } = await context.params;
-  if (!UUID_RE.test(id)) {
-    return NextResponse.json({ error: "Invalid item ID." }, { status: 400 });
-  }
-
-  const supabase = await createServerSupabaseClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getServerUser();
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   let rawBody: unknown;
@@ -59,17 +51,14 @@ export async function PATCH(
     return NextResponse.json({ error: "Invalid field values." }, { status: 400 });
   }
 
-  const { data: current } = await supabase
-    .from("extracted_data")
-    .select("*")
-    .eq("item_id", id)
-    .eq("user_id", user.id)
-    .maybeSingle();
-
-  if (!current) {
+  const db = getAdminDb();
+  const extRef = db.collection("extracted_data").doc(id);
+  const snap = await extRef.get();
+  if (!snap.exists || snap.data()?.user_id !== user.uid) {
     return NextResponse.json({ error: "Extraction not found." }, { status: 404 });
   }
 
+  const current = snap.data()!;
   const nowIso = new Date().toISOString();
   const input = parsed.data;
   const fieldMetadata = { ...(current.field_metadata ?? {}) } as Record<
@@ -80,7 +69,7 @@ export async function PATCH(
     ? [...current.correction_history]
     : [];
 
-  const trackableFields = [
+  const trackable = [
     "category",
     "summary",
     "sender_or_vendor",
@@ -97,20 +86,16 @@ export async function PATCH(
     user_corrected_at: nowIso,
     needs_clarification: false,
     clarification_questions: [],
+    updated_at: nowIso,
   };
 
-  for (const field of trackableFields) {
+  for (const field of trackable) {
     const newVal = input[field];
     if (newVal !== undefined) {
       updatePayload[field] = newVal;
       const oldVal = current[field] ?? null;
       if (String(oldVal ?? "") !== String(newVal ?? "")) {
-        history.push({
-          field,
-          old_value: oldVal,
-          new_value: newVal,
-          corrected_at: nowIso,
-        });
+        history.push({ field, old_value: oldVal, new_value: newVal, corrected_at: nowIso });
       }
       fieldMetadata[field] = {
         verification_status: "user_confirmed",
@@ -131,23 +116,8 @@ export async function PATCH(
   updatePayload.field_metadata = fieldMetadata;
   updatePayload.correction_history = history.slice(-50);
 
-  const { data: updated, error } = await supabase
-    .from("extracted_data")
-    .update(updatePayload)
-    .eq("item_id", id)
-    .eq("user_id", user.id)
-    .select("*")
-    .single();
+  await extRef.update(updatePayload);
+  await db.collection("items").doc(id).update({ status: "reviewed", updated_at: nowIso });
 
-  if (error) {
-    return NextResponse.json({ error: "Could not save edits." }, { status: 500 });
-  }
-
-  await supabase
-    .from("items")
-    .update({ status: "reviewed" })
-    .eq("id", id)
-    .eq("user_id", user.id);
-
-  return NextResponse.json({ extracted: updated });
+  return NextResponse.json({ extracted: { ...current, ...updatePayload } });
 }

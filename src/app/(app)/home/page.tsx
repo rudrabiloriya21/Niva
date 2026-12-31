@@ -1,52 +1,63 @@
+import { redirect } from "next/navigation";
 import { HomeClient } from "@/components/dashboard/home-client";
 import { DEFAULT_TIMEZONE } from "@/lib/constants";
+import { getAdminDb } from "@/lib/firebase/admin";
+import { ensureUserProfile, getServerUser } from "@/lib/firebase/server-auth";
 import { formatGreeting } from "@/lib/format";
-import { createServerSupabaseClient } from "@/lib/supabase/server";
 
 export default async function HomePage() {
-  const supabase = await createServerSupabaseClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getServerUser();
+  if (!user) redirect("/login");
 
-  const [{ data: profile }, { data: actions }, { data: recentItems }, { count: pendingReview }] =
-    await Promise.all([
-      supabase
-        .from("profiles")
-        .select("full_name, timezone")
-        .eq("id", user!.id)
-        .maybeSingle(),
-      supabase
-        .from("actions")
-        .select("id, title, description, status, priority, remind_at, due_at, source_item_id")
-        .eq("user_id", user!.id)
-        .eq("status", "pending")
-        .order("remind_at", { ascending: true, nullsFirst: false })
-        .limit(30),
-      supabase
-        .from("items")
-        .select("id, title, status, created_at")
-        .eq("user_id", user!.id)
-        .order("created_at", { ascending: false })
-        .limit(5),
-      supabase
-        .from("items")
-        .select("id", { count: "exact", head: true })
-        .eq("user_id", user!.id)
-        .in("status", ["needs_clarification", "extracted"]),
-    ]);
+  const db = getAdminDb();
+  const [profile, actionsSnap, itemsSnap] = await Promise.all([
+    ensureUserProfile(user),
+    db
+      .collection("actions")
+      .where("user_id", "==", user.uid)
+      .where("status", "==", "pending")
+      .limit(50)
+      .get(),
+    db.collection("items").where("user_id", "==", user.uid).limit(50).get(),
+  ]);
 
-  const timeZone = profile?.timezone ?? DEFAULT_TIMEZONE;
-  const firstName = (profile?.full_name ?? "").trim().split(/\s+/)[0] ?? "";
+  const actions = actionsSnap.docs
+    .map((d) => d.data() as {
+      id: string;
+      title: string;
+      description: string | null;
+      status: string;
+      priority: string;
+      remind_at: string | null;
+      due_at: string | null;
+      source_item_id: string | null;
+    })
+    .sort((a, b) => {
+      if (!a.remind_at && !b.remind_at) return 0;
+      if (!a.remind_at) return 1;
+      if (!b.remind_at) return -1;
+      return a.remind_at.localeCompare(b.remind_at);
+    });
+
+  const allItems = itemsSnap.docs
+    .map((d) => d.data() as { id: string; title: string | null; status: string; created_at: string })
+    .sort((a, b) => b.created_at.localeCompare(a.created_at));
+
+  const pendingReviewCount = allItems.filter(
+    (i) => i.status === "needs_clarification" || i.status === "extracted"
+  ).length;
+
+  const timeZone = String(profile.timezone ?? DEFAULT_TIMEZONE);
+  const firstName = String(profile.full_name ?? "").trim().split(/\s+/)[0] ?? "";
 
   return (
     <HomeClient
       greeting={formatGreeting(timeZone)}
       displayName={firstName}
       timeZone={timeZone}
-      initialActions={actions ?? []}
-      recentItems={recentItems ?? []}
-      pendingReviewCount={pendingReview ?? 0}
+      initialActions={actions}
+      recentItems={allItems.slice(0, 5)}
+      pendingReviewCount={pendingReviewCount}
     />
   );
 }

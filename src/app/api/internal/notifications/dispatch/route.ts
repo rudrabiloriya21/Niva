@@ -1,26 +1,13 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { getServerEnv } from "@/lib/env";
+import { getAdminDb } from "@/lib/firebase/admin";
 import { sendSecureWebPush } from "@/lib/notifications/web-push";
-import { logInfo, logWarn } from "@/lib/security/safe-log";
+import { logInfo } from "@/lib/security/safe-log";
 import { verifyBearerSecret } from "@/lib/security/timing";
-import { createAdminSupabaseClient } from "@/lib/supabase/admin";
 
 export const runtime = "nodejs";
 export const maxDuration = 30;
-
-interface ClaimedNotification {
-  id: string;
-  user_id: string;
-  action_id: string;
-  claim_token: string;
-  attempt_count: number;
-  max_attempts: number;
-  scheduled_for: string;
-  action_title: string;
-  action_type: string;
-  is_delayed: boolean;
-}
 
 export async function POST(request: Request) {
   const env = getServerEnv();
@@ -28,43 +15,94 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const admin = createAdminSupabaseClient();
+  const db = getAdminDb();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
   const workerId = `dispatch-${crypto.randomUUID().slice(0, 8)}`;
 
-  const { data: claimed, error: claimError } = await admin.rpc(
-    "claim_due_notifications",
-    {
-      p_batch_size: 25,
-      p_worker_id: workerId,
-      p_lease_seconds: 120,
-    }
-  );
+  const dueSnap = await db
+    .collection("notifications")
+    .where("status", "in", ["scheduled", "retry_pending", "processing"])
+    .limit(50)
+    .get();
 
-  if (claimError) {
-    logWarn({ event: "dispatch.claim_failed", errorCode: "rpc_claim_error" });
-    return NextResponse.json({ error: "Claim failed" }, { status: 500 });
-  }
-
-  const rows = (claimed ?? []) as ClaimedNotification[];
   let sentCount = 0;
   let retryCount = 0;
   let failedCount = 0;
   let skippedCount = 0;
 
-  for (const notif of rows) {
-    const { data: subs } = await admin
-      .from("push_subscriptions")
-      .select("id, endpoint, p256dh, auth, failure_count")
-      .eq("user_id", notif.user_id)
-      .eq("is_active", true);
+  for (const doc of dueSnap.docs) {
+    const n = doc.data();
+    const isDue =
+      (n.status === "scheduled" && n.scheduled_for <= nowIso) ||
+      (n.status === "retry_pending" && n.next_retry_at && n.next_retry_at <= nowIso) ||
+      (n.status === "processing" && n.lease_until && n.lease_until < nowIso);
+    if (!isDue) continue;
 
-    if (!subs || subs.length === 0) {
-      await admin.rpc("finalize_notification_delivery", {
-        p_notification_id: notif.id,
-        p_claim_token: notif.claim_token,
-        p_status: "skipped_no_subscription",
-        p_next_retry_at: null,
-        p_error_code: "no_active_subscription",
+    // Expire overdue > 24h
+    if (nowMs - new Date(n.scheduled_for).getTime() > 24 * 3600_000) {
+      await doc.ref.update({
+        status: "expired_overdue",
+        claim_token: null,
+        lease_until: null,
+        last_error_code: "overdue_24h",
+        updated_at: nowIso,
+      });
+      continue;
+    }
+
+    const claimToken = crypto.randomUUID();
+    const claimed = await db.runTransaction(async (tx) => {
+      const fresh = await tx.get(doc.ref);
+      if (!fresh.exists) return null;
+      const fd = fresh.data()!;
+      const stillDue =
+        (fd.status === "scheduled" && fd.scheduled_for <= nowIso) ||
+        (fd.status === "retry_pending" && fd.next_retry_at && fd.next_retry_at <= nowIso) ||
+        (fd.status === "processing" && fd.lease_until && fd.lease_until < nowIso);
+      if (!stillDue) return null;
+
+      const actionSnap = await tx.get(db.collection("actions").doc(fd.action_id));
+      if (!actionSnap.exists || actionSnap.data()?.status !== "pending") {
+        tx.update(doc.ref, { status: "canceled", updated_at: nowIso });
+        return null;
+      }
+
+      const attemptCount = Number(fd.attempt_count ?? 0) + 1;
+      tx.update(doc.ref, {
+        status: "processing",
+        claim_token: claimToken,
+        attempt_count: attemptCount,
+        lease_until: new Date(nowMs + 120_000).toISOString(),
+        locked_by: workerId,
+        updated_at: nowIso,
+      });
+      return {
+        id: doc.id,
+        user_id: String(fd.user_id),
+        action_id: String(fd.action_id),
+        max_attempts: Number(fd.max_attempts ?? 3),
+        attempt_count: attemptCount,
+        action_title: String(actionSnap.data()?.title ?? "Reminder"),
+        is_delayed: nowMs - new Date(fd.scheduled_for).getTime() > 15 * 60_000,
+      };
+    });
+
+    if (!claimed) continue;
+
+    const subsSnap = await db
+      .collection("push_subscriptions")
+      .where("user_id", "==", claimed.user_id)
+      .where("is_active", "==", true)
+      .get();
+
+    if (subsSnap.empty) {
+      await doc.ref.update({
+        status: "skipped_no_subscription",
+        claim_token: null,
+        lease_until: null,
+        last_error_code: "no_active_subscription",
+        updated_at: new Date().toISOString(),
       });
       skippedCount++;
       continue;
@@ -76,40 +114,36 @@ export async function POST(request: Request) {
     let lastErrorCode: string | null = null;
 
     const payload = {
-      notificationId: notif.id,
-      actionId: notif.action_id,
-      title: notif.is_delayed ? `Missed reminder: ${notif.action_title}` : notif.action_title,
+      notificationId: claimed.id,
+      actionId: claimed.action_id,
+      title: claimed.is_delayed ? `Missed reminder: ${claimed.action_title}` : claimed.action_title,
       body: "Open Niva to view or mark done.",
-      delayed: notif.is_delayed,
+      delayed: claimed.is_delayed,
     };
 
-    for (const sub of subs) {
+    for (const subDoc of subsSnap.docs) {
+      const sub = subDoc.data();
       const result = await sendSecureWebPush(
         { endpoint: sub.endpoint, p256dh: sub.p256dh, auth: sub.auth },
         payload
       );
 
-      await admin.from("notification_attempts").insert({
-        notification_id: notif.id,
-        user_id: notif.user_id,
-        subscription_id: sub.id,
-        attempt_number: notif.attempt_count,
+      await db.collection("notification_attempts").add({
+        notification_id: claimed.id,
+        user_id: claimed.user_id,
+        subscription_id: subDoc.id,
+        attempt_number: claimed.attempt_count,
         outcome: result.outcome,
         http_status: result.httpStatus ?? null,
         error_code: result.errorCode ?? null,
+        created_at: new Date().toISOString(),
       });
 
       if (result.outcome === "sent") {
         anySent = true;
-        await admin
-          .from("push_subscriptions")
-          .update({ failure_count: 0, last_success_at: new Date().toISOString() })
-          .eq("id", sub.id);
+        await subDoc.ref.update({ failure_count: 0, last_success_at: new Date().toISOString() });
       } else if (result.outcome === "gone") {
-        await admin
-          .from("push_subscriptions")
-          .update({ is_active: false, deactivated_reason: result.errorCode ?? "http_410_gone" })
-          .eq("id", sub.id);
+        await subDoc.ref.update({ is_active: false, deactivated_reason: result.errorCode ?? "http_410_gone" });
       } else if (result.outcome === "ambiguous") {
         anyAmbiguous = true;
         lastErrorCode = result.errorCode ?? "ambiguous_timeout";
@@ -118,64 +152,29 @@ export async function POST(request: Request) {
         lastErrorCode = result.errorCode ?? "retryable_error";
       } else {
         lastErrorCode = result.errorCode ?? "permanent_error";
-        const newFailures = (sub.failure_count ?? 0) + 1;
-        await admin
-          .from("push_subscriptions")
-          .update({
-            failure_count: newFailures,
-            is_active: newFailures < 5,
-            deactivated_reason: newFailures >= 5 ? "repeated_errors" : null,
-          })
-          .eq("id", sub.id);
+        const newFailures = Number(sub.failure_count ?? 0) + 1;
+        await subDoc.ref.update({
+          failure_count: newFailures,
+          is_active: newFailures < 5,
+          deactivated_reason: newFailures >= 5 ? "repeated_errors" : null,
+        });
       }
     }
 
+    const maxAttempts = Number(claimed.max_attempts ?? 3);
     if (anySent) {
-      await admin.rpc("finalize_notification_delivery", {
-        p_notification_id: notif.id,
-        p_claim_token: notif.claim_token,
-        p_status: "sent",
-        p_next_retry_at: null,
-        p_error_code: null,
-      });
+      await doc.ref.update({ status: "sent", sent_at: new Date().toISOString(), claim_token: null, lease_until: null, last_error_code: null });
       sentCount++;
-    } else if (
-      (anyRetryable && notif.attempt_count < notif.max_attempts) ||
-      (anyAmbiguous && notif.attempt_count < 2) // Retry ambiguous timeout at most once!
-    ) {
-      const backoffMs = notif.attempt_count === 1 ? 2 * 60_000 : 10 * 60_000;
-      await admin.rpc("finalize_notification_delivery", {
-        p_notification_id: notif.id,
-        p_claim_token: notif.claim_token,
-        p_status: "retry_pending",
-        p_next_retry_at: new Date(Date.now() + backoffMs).toISOString(),
-        p_error_code: lastErrorCode,
-      });
+    } else if ((anyRetryable && claimed.attempt_count < maxAttempts) || (anyAmbiguous && claimed.attempt_count < 2)) {
+      const backoffMs = claimed.attempt_count === 1 ? 2 * 60_000 : 10 * 60_000;
+      await doc.ref.update({ status: "retry_pending", next_retry_at: new Date(Date.now() + backoffMs).toISOString(), claim_token: null, lease_until: null, last_error_code: lastErrorCode });
       retryCount++;
     } else {
-      await admin.rpc("finalize_notification_delivery", {
-        p_notification_id: notif.id,
-        p_claim_token: notif.claim_token,
-        p_status: "failed",
-        p_next_retry_at: null,
-        p_error_code: lastErrorCode,
-      });
+      await doc.ref.update({ status: "failed", claim_token: null, lease_until: null, last_error_code: lastErrorCode });
       failedCount++;
     }
   }
 
-  logInfo({
-    event: "dispatch.batch_completed",
-    count: rows.length,
-    status: `sent:${sentCount},retry:${retryCount},fail:${failedCount},skip:${skippedCount}`,
-  });
-
-  return NextResponse.json({
-    ok: true,
-    claimed: rows.length,
-    sent: sentCount,
-    retry: retryCount,
-    failed: failedCount,
-    skipped: skippedCount,
-  });
+  logInfo({ event: "dispatch.batch_completed", status: `sent:${sentCount},retry:${retryCount},fail:${failedCount},skip:${skippedCount}` });
+  return NextResponse.json({ ok: true, sent: sentCount, retry: retryCount, failed: failedCount, skipped: skippedCount });
 }

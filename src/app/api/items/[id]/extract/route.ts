@@ -4,41 +4,35 @@ import {
   CURRENT_AI_CONSENT_VERSION,
   DEFAULT_LOCALE,
   DEFAULT_TIMEZONE,
-  STORAGE_BUCKET,
 } from "@/lib/constants";
 import {
   hasExternalAiProviderConfigured,
   runWithAiProviderFallback,
 } from "@/lib/ai/registry";
 import { parseDocumentDeterministically } from "@/lib/extraction/deterministic-parser";
-import { getTodayIsoInTimeZone } from "@/lib/format";
+import { getAdminDb, getAdminStorage } from "@/lib/firebase/admin";
 import {
-  acquireIdempotencyKey,
-  completeIdempotencyKey,
-} from "@/lib/security/idempotency";
+  acquireIdempotency,
+  beginItemExtraction,
+  checkRateLimit,
+  completeIdempotency,
+  failItemExtraction,
+  saveExtractionResult,
+} from "@/lib/firebase/ops";
+import { ensureUserProfile, getServerUser } from "@/lib/firebase/server-auth";
+import { getTodayIsoInTimeZone } from "@/lib/format";
 import { logInfo, logWarn } from "@/lib/security/safe-log";
 import { sha256Hex } from "@/lib/security/sha256";
-import { createAdminSupabaseClient } from "@/lib/supabase/admin";
-import { createServerSupabaseClient } from "@/lib/supabase/server";
 
 export const runtime = "nodejs";
 export const maxDuration = 30;
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export async function POST(
   request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
   const { id: itemId } = await context.params;
-  if (!UUID_RE.test(itemId)) {
-    return NextResponse.json({ error: "Invalid item ID." }, { status: 400 });
-  }
-
-  const supabase = await createServerSupabaseClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getServerUser();
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   let mode: "deterministic" | "ai" = "ai";
@@ -49,10 +43,7 @@ export async function POST(
     // default mode = 'ai'
   }
 
-  const { data: allowed } = await supabase.rpc("check_my_rate_limit", {
-    p_scope: "extract",
-  });
-  if (allowed === false) {
+  if (!(await checkRateLimit(user.uid, "extract"))) {
     return NextResponse.json(
       { error: "Too many extraction requests. Please wait a minute." },
       { status: 429 }
@@ -61,7 +52,7 @@ export async function POST(
 
   const idemKey = request.headers.get("Idempotency-Key");
   const requestHash = sha256Hex(`${itemId}:${mode}`);
-  const idem = await acquireIdempotencyKey(supabase, user.id, "extract", idemKey, requestHash);
+  const idem = await acquireIdempotency(user.uid, "extract", idemKey, requestHash);
   if (idem.state === "replay") return NextResponse.json(idem.body, { status: idem.status });
   if (idem.state === "conflict") {
     return NextResponse.json({ error: "Extraction already in progress." }, { status: 409 });
@@ -70,31 +61,23 @@ export async function POST(
     return NextResponse.json({ error: "Idempotency key mismatch." }, { status: 422 });
   }
 
-  const [{ data: item }, { data: profile }] = await Promise.all([
-    supabase
-      .from("items")
-      .select("id, storage_path, mime_type, raw_text")
-      .eq("id", itemId)
-      .eq("user_id", user.id)
-      .maybeSingle(),
-    supabase
-      .from("profiles")
-      .select("timezone, locale, account_status, ai_consent_at, ai_consent_version, ai_consent_withdrawn_at")
-      .eq("id", user.id)
-      .maybeSingle(),
+  const db = getAdminDb();
+  const [itemSnap, profile] = await Promise.all([
+    db.collection("items").doc(itemId).get(),
+    ensureUserProfile(user),
   ]);
 
-  if (!item || !profile || profile.account_status !== "active") {
+  if (!itemSnap.exists || itemSnap.data()?.user_id !== user.uid || profile.account_status !== "active") {
     return NextResponse.json({ error: "Not found" }, { status: 404 });
   }
+  const item = itemSnap.data()!;
 
-  // Enforce explicit AI consent ONLY when calling optional external AI
   if (mode === "ai") {
-    const hasConfigured = await hasExternalAiProviderConfigured();
-    if (!hasConfigured) {
+    if (!(await hasExternalAiProviderConfigured())) {
       return NextResponse.json(
         {
-          error: "No external AI provider is configured. You can review the OCR extraction or edit details manually.",
+          error:
+            "No external AI provider is configured. You can review the OCR extraction or edit details manually.",
           code: "ai_unconfigured",
         },
         { status: 400 }
@@ -110,7 +93,7 @@ export async function POST(
     if (!consentGranted) {
       return NextResponse.json(
         {
-          error: "Please accept external AI processing consent before enhancing with AI.",
+          error: "Please grant external AI processing consent in Settings before enhancing with AI.",
           code: "consent_required",
         },
         { status: 403 }
@@ -119,28 +102,23 @@ export async function POST(
   }
 
   const processingToken = crypto.randomUUID();
-  const admin = createAdminSupabaseClient();
-
-  const { data: claimState } = await admin.rpc("begin_item_extraction", {
-    p_user_id: user.id,
-    p_item_id: itemId,
-    p_processing_token: processingToken,
-    p_lease_seconds: 90,
-    p_quota_type: mode === "ai" ? "ai" : "ocr",
-  });
+  const claimState = await beginItemExtraction(
+    user.uid,
+    itemId,
+    processingToken,
+    mode === "ai" ? "ai" : "ocr",
+    90
+  );
 
   if (claimState === "already_processing") {
-    return NextResponse.json(
-      { error: "This item is already being processed." },
-      { status: 409 }
-    );
+    return NextResponse.json({ error: "This item is already being processed." }, { status: 409 });
   }
   if (claimState === "quota_exceeded") {
     return NextResponse.json(
       {
         error:
           mode === "ai"
-            ? "Monthly AI enhancement limit reached. Local OCR extraction and manual editing remain available."
+            ? "Monthly AI enhancement limit reached. Local OCR extraction remains available."
             : "Monthly capture limit reached.",
         code: "quota_exceeded",
       },
@@ -151,8 +129,8 @@ export async function POST(
     return NextResponse.json({ error: "Could not start extraction." }, { status: 400 });
   }
 
-  const timeZone = profile.timezone ?? DEFAULT_TIMEZONE;
-  const locale = profile.locale ?? DEFAULT_LOCALE;
+  const timeZone = String(profile.timezone ?? DEFAULT_TIMEZONE);
+  const locale = String(profile.locale ?? DEFAULT_LOCALE);
   const todayIso = getTodayIsoInTimeZone(timeZone);
   const deterministicDraft = parseDocumentDeterministically(item.raw_text, {
     timeZone,
@@ -161,44 +139,39 @@ export async function POST(
   });
 
   if (mode === "deterministic") {
-    const itemStatus = deterministicDraft.needs_clarification ? "needs_clarification" : "extracted";
-    await admin.rpc("save_extraction_result", {
-      p_user_id: user.id,
-      p_item_id: itemId,
-      p_processing_token: processingToken,
-      p_item_title: deterministicDraft.title,
-      p_item_status: itemStatus,
-      p_extracted: { ...deterministicDraft },
-      p_suggested_actions: deterministicDraft.suggested_actions,
-      p_extraction_engine: "deterministic_ocr",
-      p_model_used: "deterministic-parser-v3",
-      p_prompt_tokens: 0,
-      p_output_tokens: 0,
-      p_estimated_cost_usd: 0,
+    await saveExtractionResult({
+      userId: user.uid,
+      itemId,
+      processingToken,
+      extraction: deterministicDraft,
+      engine: "deterministic_ocr",
+      modelUsed: "deterministic-parser-v3",
+      promptTokens: 0,
+      outputTokens: 0,
+      estimatedCostUsd: 0,
     });
-    const body = { ok: true, engine: "deterministic_ocr", status: itemStatus };
-    await completeIdempotencyKey(supabase, user.id, "extract", idemKey, 200, body);
+    const body = { ok: true, engine: "deterministic_ocr" };
+    await completeIdempotency(user.uid, "extract", idemKey, 200, body);
     return NextResponse.json(body);
   }
 
-  // Optional AI mode: load bytes only if OCR text is too short (saves 2,048 visual tokens!)
   let imageBytes: Buffer | undefined;
-  const ocrTooShort = (item.raw_text ?? "").replace(/\s+/g, "").length < 40;
+  const ocrTooShort = String(item.raw_text ?? "").replace(/\s+/g, "").length < 40;
   if (ocrTooShort && item.storage_path) {
-    const { data: blob } = await supabase.storage
-      .from(STORAGE_BUCKET)
-      .download(item.storage_path);
-    if (blob) {
-      imageBytes = Buffer.from(await blob.arrayBuffer());
+    try {
+      const [buf] = await getAdminStorage().bucket().file(item.storage_path).download();
+      imageBytes = buf;
+    } catch {
+      imageBytes = undefined;
     }
   }
 
   try {
     const aiResult = await runWithAiProviderFallback({
       itemId,
-      ocrText: item.raw_text,
+      ocrText: item.raw_text ?? null,
       imageBytes,
-      mimeType: (item.mime_type as "image/jpeg" | "image/png" | "image/webp") ?? "image/webp",
+      mimeType: item.mime_type ?? "image/webp",
       userTimezone: timeZone,
       referenceDateIso: todayIso,
       locale,
@@ -206,35 +179,23 @@ export async function POST(
     });
 
     const engine = aiResult.isFallback ? "deterministic_ocr" : "hybrid_ocr_ai";
-    const itemStatus = aiResult.extraction.needs_clarification ? "needs_clarification" : "extracted";
-
-    const { data: saved } = await admin.rpc("save_extraction_result", {
-      p_user_id: user.id,
-      p_item_id: itemId,
-      p_processing_token: processingToken,
-      p_item_title: aiResult.extraction.title,
-      p_item_status: itemStatus,
-      p_extracted: { ...aiResult.extraction },
-      p_suggested_actions: aiResult.extraction.suggested_actions,
-      p_extraction_engine: engine,
-      p_model_used: aiResult.model,
-      p_prompt_tokens: aiResult.usage.promptTokens,
-      p_output_tokens: aiResult.usage.completionTokens,
-      p_estimated_cost_usd: aiResult.usage.estimatedCostUsd,
+    const saved = await saveExtractionResult({
+      userId: user.uid,
+      itemId,
+      processingToken,
+      extraction: aiResult.extraction,
+      engine,
+      modelUsed: aiResult.model,
+      promptTokens: aiResult.usage.promptTokens,
+      outputTokens: aiResult.usage.completionTokens,
+      estimatedCostUsd: aiResult.usage.estimatedCostUsd,
     });
 
     if (!saved) {
       return NextResponse.json({ error: "Stale extraction lease rejected." }, { status: 409 });
     }
 
-    // If every external provider failed and we fell back to deterministic, release AI quota!
     if (aiResult.isFallback) {
-      await admin
-        .from("quota_reservations")
-        .update({ status: "released", resolved_at: new Date().toISOString() })
-        .eq("user_id", user.id)
-        .eq("item_id", itemId)
-        .eq("processing_token", processingToken);
       logWarn({ event: "ai.all_providers_fallback", itemId });
     } else {
       logInfo({
@@ -243,8 +204,6 @@ export async function POST(
         provider: aiResult.provider,
         engine,
         durationMs: aiResult.latencyMs,
-        promptTokens: aiResult.usage.promptTokens,
-        completionTokens: aiResult.usage.completionTokens,
       });
     }
 
@@ -254,20 +213,19 @@ export async function POST(
       model: aiResult.model,
       engine,
       isFallback: aiResult.isFallback,
-      status: itemStatus,
     };
-    await completeIdempotencyKey(supabase, user.id, "extract", idemKey, 200, body);
+    await completeIdempotency(user.uid, "extract", idemKey, 200, body);
     return NextResponse.json(body);
   } catch (err) {
     const code = err instanceof Error ? err.message.slice(0, 64) : "extraction_failed";
-    await admin.rpc("fail_item_extraction", {
-      p_user_id: user.id,
-      p_item_id: itemId,
-      p_processing_token: processingToken,
-      p_error_code: code,
-      p_error_message: "AI enhancement failed. Your local OCR extraction is still safe.",
-      p_release_quota: true,
-    });
+    await failItemExtraction(
+      user.uid,
+      itemId,
+      processingToken,
+      code,
+      "AI enhancement failed. Your local OCR extraction is still safe.",
+      true
+    );
     return NextResponse.json(
       { error: "AI enhancement failed. Local OCR details remain available.", code },
       { status: 502 }

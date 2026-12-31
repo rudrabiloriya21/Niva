@@ -1,0 +1,344 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following Cloud Firestore
+// data structures for Niva (strict owner isolation keyed by
+// Firebase Auth uid). All client writes except scoped profile
+// preference updates are denied; mutations flow through
+// authenticated Next.js API routes using the Firebase Admin SDK.
+//
+// Collection: profiles
+// Document ID: {userId} (Firebase Auth uid)
+// Fields:
+//   - uid: string (required, immutable, must equal userId)
+//   - full_name: string | null (optional, mutable, max 120 chars)
+//   - email: string | null (optional, immutable, PII - owner read only)
+//   - photo_url: string | null (optional, immutable)
+//   - timezone: string (required, mutable, 1..64 chars, e.g. 'Asia/Kolkata')
+//   - locale: string (required, mutable, 2..20 chars, e.g. 'en-IN')
+//   - currency: string (required, mutable, ISO 4217 3-letter uppercase)
+//   - plan_tier: string (required, immutable, 'free' | 'plus' | 'family')
+//   - monthly_capture_limit: int (required, immutable, >= 0)
+//   - monthly_ai_limit: int (required, immutable, >= 0)
+//   - account_status: string (required, immutable, 'active' | 'pending_deletion')
+//   - ai_consent_at: timestamp | null (optional, immutable)
+//   - ai_consent_version: string | null (optional, immutable)
+//   - ai_consent_withdrawn_at: timestamp | null (optional, immutable)
+//   - data_retention_days: int (required, mutable, 30..3650)
+//   - created_at: timestamp (required, immutable)
+//   - updated_at: timestamp (required, mutable, recent timestamp <= request.time)
+//
+// Collection: items
+// Document ID: {itemId}
+// Fields:
+//   - user_id: string (required, immutable, Firebase Auth uid)
+//   - title: string | null (optional, max 200 chars)
+//   - source_type: string (required, 'image'|'screenshot'|'pdf'|'text'|'voice'|'share')
+//   - status: string (required)
+//   - mime_type: string | null (optional)
+//   - file_size_bytes: int | null (optional, > 0)
+//   - storage_path: string | null (optional)
+//   - raw_text: string | null (optional, max 65536 chars)
+//   - retention_until: timestamp | null (optional)
+//   - created_at: timestamp (required, immutable)
+//   - updated_at: timestamp (required)
+// Access: Owner read only; all writes strictly server-side (Admin SDK).
+//
+// Collection: extracted_data
+// Document ID: {itemId}
+// Fields:
+//   - user_id: string (required, immutable, Firebase Auth uid)
+// Access: Owner read only; all writes strictly server-side (Admin SDK).
+//
+// Collection: actions
+// Document ID: {actionId}
+// Fields:
+//   - user_id: string (required, immutable, Firebase Auth uid)
+// Access: Owner read only; all writes strictly server-side (Admin SDK).
+//
+// Collection: relationships
+// Document ID: {relId}
+// Fields:
+//   - user_id: string (required, immutable, Firebase Auth uid)
+// Access: Owner read only; all writes strictly server-side (Admin SDK).
+//
+// Collection: notifications
+// Document ID: {notifId}
+// Fields:
+//   - user_id: string (required, immutable, Firebase Auth uid)
+// Access: Owner read only; all writes strictly server-side (Admin SDK).
+//
+// Collection: notification_attempts
+// Document ID: {attemptId}
+// Fields:
+//   - user_id: string (required, immutable, Firebase Auth uid)
+// Access: Owner read only; all writes strictly server-side (Admin SDK).
+//
+// Collection: activity_logs
+// Document ID: {logId}
+// Fields:
+//   - user_id: string (required, immutable, Firebase Auth uid)
+// Access: Owner read only; all writes strictly server-side (Admin SDK).
+//
+// Collection: usage_counters
+// Document ID: {docId}
+// Fields:
+//   - user_id: string (required, immutable, Firebase Auth uid)
+// Access: Owner read only; all writes strictly server-side (Admin SDK).
+//
+// Server-only Collections (no client read or write access):
+//   - push_subscriptions/{subId}
+//   - quota_reservations/{resId}
+//   - rate_limits/{limitId}
+//   - idempotency_keys/{keyId}
+//   - deletion_requests/{reqId}
+//   - ai_provider_state/{stateId}
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request is from an authenticated Firebase Auth user
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if authenticated user matches the path userId
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if authenticated user owns an existing document via user_id
+    function isDocUserOwner() {
+      return isAuthenticated() &&
+        resource.data.user_id is string &&
+        resource.data.user_id == request.auth.uid;
+    }
+
+    // Ensure uid field is not modified on update
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    // Ensure required fields exist in the resulting document
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Ensure the resulting document contains only allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Ensure specified immutable fields were not modified on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate string length bounds
+    function isBoundedString(value, minLen, maxLen) {
+      return value is string &&
+        value.size() >= minLen &&
+        value.size() <= maxLen;
+    }
+
+    // Validate nullable string length bounds
+    function isNullableBoundedString(value, maxLen) {
+      return value == null || (value is string && value.size() <= maxLen);
+    }
+
+    // Validate ISO 4217 uppercase 3-letter currency code
+    function isValidCurrency(value) {
+      return value is string &&
+        value.size() == 3 &&
+        value.matches('^[A-Z]{3}$');
+    }
+
+    // Validate timestamp is recent (within the last 5 minutes and not in the future)
+    function isRecent(time) {
+      return time is timestamp &&
+        time > request.time - duration.value(5, 'm') &&
+        time <= request.time;
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    // Validates a client-initiated update to profiles/{userId}.
+    // Blocks schema pollution, immutable field tampering, privilege
+    // escalation (plan_tier, quotas, account_status, ai_consent_*),
+    // type juggling, and oversized payloads.
+    function isValidProfileUpdate(data, existing, userId) {
+      let allowedKeys = [
+        'uid',
+        'full_name',
+        'email',
+        'photo_url',
+        'timezone',
+        'locale',
+        'currency',
+        'plan_tier',
+        'monthly_capture_limit',
+        'monthly_ai_limit',
+        'account_status',
+        'ai_consent_at',
+        'ai_consent_version',
+        'ai_consent_withdrawn_at',
+        'data_retention_days',
+        'created_at',
+        'updated_at'
+      ];
+      let requiredKeys = [
+        'uid',
+        'timezone',
+        'locale',
+        'currency',
+        'plan_tier',
+        'monthly_capture_limit',
+        'monthly_ai_limit',
+        'account_status',
+        'data_retention_days',
+        'created_at',
+        'updated_at'
+      ];
+      let mutableKeys = [
+        'full_name',
+        'timezone',
+        'locale',
+        'currency',
+        'data_retention_days',
+        'updated_at'
+      ];
+      let immutableKeys = [
+        'uid',
+        'email',
+        'photo_url',
+        'plan_tier',
+        'monthly_capture_limit',
+        'monthly_ai_limit',
+        'account_status',
+        'ai_consent_at',
+        'ai_consent_version',
+        'ai_consent_withdrawn_at',
+        'created_at'
+      ];
+
+      return hasOnlyAllowedFields(allowedKeys) &&
+        hasRequiredFields(requiredKeys) &&
+        data.diff(existing).affectedKeys().hasOnly(mutableKeys) &&
+        areImmutableFieldsUnchanged(immutableKeys) &&
+        uidNotModified() &&
+        data.uid == userId &&
+        (!('full_name' in data) || isNullableBoundedString(data.full_name, 120)) &&
+        isBoundedString(data.timezone, 1, 64) &&
+        isBoundedString(data.locale, 2, 20) &&
+        isValidCurrency(data.currency) &&
+        data.data_retention_days is int &&
+        data.data_retention_days >= 30 &&
+        data.data_retention_days <= 3650 &&
+        isRecent(data.updated_at);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. User profiles (contains PII — strict owner isolation)
+    match /profiles/{userId} {
+      allow read: if isOwner(userId);
+      allow create: if false;
+      allow update: if isOwner(userId) &&
+        resource.data.account_status == 'active' &&
+        isValidProfileUpdate(request.resource.data, resource.data, userId);
+      allow delete: if false;
+    }
+
+    // 2. Captured items (server-side validated writes only)
+    match /items/{itemId} {
+      allow read: if isDocUserOwner();
+      allow write: if false;
+    }
+
+    // 3. Structured extraction output (server-side writes only)
+    match /extracted_data/{itemId} {
+      allow read: if isDocUserOwner();
+      allow write: if false;
+    }
+
+    // 4. Actions / reminders (server-side writes only)
+    match /actions/{actionId} {
+      allow read: if isDocUserOwner();
+      allow write: if false;
+    }
+
+    // 5. Personal obligation graph relationships (server-side writes only)
+    match /relationships/{relId} {
+      allow read: if isDocUserOwner();
+      allow write: if false;
+    }
+
+    // 6. Notifications (owner read only; server-side dispatch & writes)
+    match /notifications/{notifId} {
+      allow read: if isDocUserOwner();
+      allow write: if false;
+    }
+
+    // 7. Notification delivery attempts (owner read only; server-side writes)
+    match /notification_attempts/{attemptId} {
+      allow read: if isDocUserOwner();
+      allow write: if false;
+    }
+
+    // 8. Activity logs (owner read only; immutable server-side audit trail)
+    match /activity_logs/{logId} {
+      allow read: if isDocUserOwner();
+      allow write: if false;
+    }
+
+    // 9. Usage counters (owner read only; atomic server-side increments)
+    match /usage_counters/{docId} {
+      allow read: if isDocUserOwner();
+      allow write: if false;
+    }
+
+    // 10. Sensitive server-only collections (Admin SDK exclusively)
+    match /push_subscriptions/{subId} {
+      allow read, write: if false;
+    }
+
+    match /quota_reservations/{resId} {
+      allow read, write: if false;
+    }
+
+    match /rate_limits/{limitId} {
+      allow read, write: if false;
+    }
+
+    match /idempotency_keys/{keyId} {
+      allow read, write: if false;
+    }
+
+    match /deletion_requests/{reqId} {
+      allow read, write: if false;
+    }
+
+    match /ai_provider_state/{stateId} {
+      allow read, write: if false;
+    }
+
+    // Default deny catch-all for all other paths and subcollections
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

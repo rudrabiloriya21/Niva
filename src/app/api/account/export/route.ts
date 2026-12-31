@@ -1,74 +1,62 @@
 import { NextResponse } from "next/server";
-import { STORAGE_BUCKET } from "@/lib/constants";
-import { createServerSupabaseClient } from "@/lib/supabase/server";
+import { getAdminDb, getAdminStorage } from "@/lib/firebase/admin";
+import { checkRateLimit } from "@/lib/firebase/ops";
+import { getServerUser } from "@/lib/firebase/server-auth";
 
 export async function GET() {
-  const supabase = await createServerSupabaseClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getServerUser();
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
-  const { data: allowed } = await supabase.rpc("check_my_rate_limit", {
-    p_scope: "export",
-  });
-  if (allowed === false) {
+  if (!(await checkRateLimit(user.uid, "export"))) {
     return NextResponse.json({ error: "Please wait before exporting again." }, { status: 429 });
   }
 
-  const [
-    profileRes,
-    itemsRes,
-    extractedRes,
-    actionsRes,
-    relationshipsRes,
-    notificationsRes,
-    activityRes,
-  ] = await Promise.all([
-    supabase.from("profiles").select("id, full_name, timezone, locale, currency, ai_consent_at, ai_consent_version, ai_consent_withdrawn_at, data_retention_days, created_at").eq("id", user.id).maybeSingle(),
-    supabase.from("items").select("id, title, source_type, status, mime_type, file_size_bytes, storage_path, content_sha256, raw_text, captured_at, retention_until, created_at").eq("user_id", user.id).order("created_at", { ascending: false }),
-    supabase.from("extracted_data").select("*").eq("user_id", user.id),
-    supabase.from("actions").select("*").eq("user_id", user.id).order("created_at", { ascending: false }),
-    supabase.from("relationships").select("*").eq("user_id", user.id),
-    supabase.from("notifications").select("id, action_id, channel, scheduled_for, status, attempt_count, sent_at, last_error_code, created_at").eq("user_id", user.id),
-    supabase.from("activity_logs").select("event_type, model_used, input_tokens, output_tokens, created_at").eq("user_id", user.id).order("created_at", { ascending: false }).limit(500),
-  ]);
+  const db = getAdminDb();
+  const [profileSnap, itemsSnap, extSnap, actionsSnap, relSnap, notifSnap, logSnap] =
+    await Promise.all([
+      db.collection("profiles").doc(user.uid).get(),
+      db.collection("items").where("user_id", "==", user.uid).get(),
+      db.collection("extracted_data").where("user_id", "==", user.uid).get(),
+      db.collection("actions").where("user_id", "==", user.uid).get(),
+      db.collection("relationships").where("user_id", "==", user.uid).get(),
+      db.collection("notifications").where("user_id", "==", user.uid).get(),
+      db.collection("activity_logs").where("user_id", "==", user.uid).limit(500).get(),
+    ]);
 
-  // Short-lived (15 min) signed URLs manifest for original uploaded files
   const filesManifest: Array<{ item_id: string; signed_url: string; expires_in_seconds: number }> = [];
-  for (const item of itemsRes.data ?? []) {
-    if (!item.storage_path) continue;
-    const { data: signed } = await supabase.storage
-      .from(STORAGE_BUCKET)
-      .createSignedUrl(item.storage_path, 900);
-    if (signed?.signedUrl) {
-      filesManifest.push({
-        item_id: item.id,
-        signed_url: signed.signedUrl,
-        expires_in_seconds: 900,
-      });
+  for (const doc of itemsSnap.docs) {
+    const sp = doc.data().storage_path as string | null;
+    if (!sp) continue;
+    try {
+      const [url] = await getAdminStorage()
+        .bucket()
+        .file(sp)
+        .getSignedUrl({ action: "read", expires: Date.now() + 900 * 1000 });
+      filesManifest.push({ item_id: doc.id, signed_url: url, expires_in_seconds: 900 });
+    } catch {
+      // skip unavailable file
     }
   }
 
-  const exportPayload = {
+  const payload = {
     export_version: "niva-export-v1",
     exported_at: new Date().toISOString(),
     note: "Original images are linked in files_manifest with 15-minute signed URLs.",
-    profile: profileRes.data ?? null,
-    items: (itemsRes.data ?? []).map((item) => {
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
-      const { storage_path, ...rest } = item;
+    profile: profileSnap.exists ? profileSnap.data() : null,
+    items: itemsSnap.docs.map((d) => {
+      const rest = { ...d.data() };
+      delete rest.storage_path;
       return rest;
     }),
-    extracted_data: extractedRes.data ?? [],
-    actions: actionsRes.data ?? [],
-    relationships: relationshipsRes.data ?? [],
-    notifications: notificationsRes.data ?? [],
-    activity_logs: activityRes.data ?? [],
+    extracted_data: extSnap.docs.map((d) => d.data()),
+    actions: actionsSnap.docs.map((d) => d.data()),
+    relationships: relSnap.docs.map((d) => d.data()),
+    notifications: notifSnap.docs.map((d) => d.data()),
+    activity_logs: logSnap.docs.map((d) => d.data()),
     files_manifest: filesManifest,
   };
 
-  return new NextResponse(JSON.stringify(exportPayload, null, 2), {
+  return new NextResponse(JSON.stringify(payload, null, 2), {
     status: 200,
     headers: {
       "Content-Type": "application/json",

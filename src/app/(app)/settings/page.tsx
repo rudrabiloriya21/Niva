@@ -2,10 +2,12 @@
 
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+import { onAuthStateChanged, signOut } from "firebase/auth";
+import { doc, getDoc } from "firebase/firestore";
 import { toast } from "sonner";
 import { Download, Loader2, Shield, Trash2 } from "lucide-react";
 import { PushOptInCard } from "@/components/push/push-opt-in-card";
-import { createBrowserSupabaseClient } from "@/lib/supabase/client";
+import { auth, db } from "@/lib/firebase/client";
 
 export default function SettingsPage() {
   const router = useRouter();
@@ -16,23 +18,27 @@ export default function SettingsPage() {
   const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
-    const supabase = createBrowserSupabaseClient();
-    supabase.auth.getUser().then(async ({ data: { user } }) => {
-      if (!user) return;
-      const { data: profile } = await supabase
-        .from("profiles")
-        .select("ai_consent_at, ai_consent_withdrawn_at")
-        .eq("id", user.id)
-        .maybeSingle();
-      const active = Boolean(
-        profile?.ai_consent_at &&
-          (!profile.ai_consent_withdrawn_at ||
-            new Date(profile.ai_consent_at).getTime() >
-              new Date(profile.ai_consent_withdrawn_at).getTime())
-      );
-      setAiConsented(active);
-      setLoading(false);
+    const unsubscribe = onAuthStateChanged(auth, (fbUser) => {
+      if (!fbUser) {
+        setLoading(false);
+        return;
+      }
+      getDoc(doc(db, "profiles", fbUser.uid))
+        .then((snap) => {
+          if (!snap.exists()) return;
+          const p = snap.data();
+          const active = Boolean(
+            p.ai_consent_at &&
+              (!p.ai_consent_withdrawn_at ||
+                new Date(p.ai_consent_at).getTime() >
+                  new Date(p.ai_consent_withdrawn_at).getTime())
+          );
+          setAiConsented(active);
+        })
+        .catch(() => {})
+        .finally(() => setLoading(false));
     });
+    return () => unsubscribe();
   }, []);
 
   async function toggleConsent() {
@@ -73,8 +79,7 @@ export default function SettingsPage() {
         return;
       }
       toast.success(json.message ?? "Your account has been deleted.");
-      const supabase = createBrowserSupabaseClient();
-      await supabase.auth.signOut();
+      await signOut(auth).catch(() => {});
       router.replace("/");
     } finally {
       setDeleting(false);
@@ -97,7 +102,7 @@ export default function SettingsPage() {
         <PushOptInCard />
       </section>
 
-      <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-xs space-y-3">
+      <section className="space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-xs">
         <div className="flex items-start gap-3">
           <Shield className="mt-0.5 h-5 w-5 text-[var(--accent)]" />
           <div>
@@ -120,7 +125,7 @@ export default function SettingsPage() {
         </button>
       </section>
 
-      <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-xs space-y-3">
+      <section className="space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-xs">
         <h2 className="text-sm font-semibold">Export your data</h2>
         <p className="text-xs text-[var(--muted-foreground)]">
           Download a JSON archive of your profile, extracted details, correction history, actions,
@@ -135,7 +140,7 @@ export default function SettingsPage() {
         </a>
       </section>
 
-      <section className="rounded-2xl border border-[#fecaca] bg-[#fef2f2] p-5 space-y-3">
+      <section className="space-y-3 rounded-2xl border border-[#fecaca] bg-[#fef2f2] p-5">
         <h2 className="text-sm font-semibold text-[#991b1b]">Delete account</h2>
         <p className="text-xs text-[#7f1d1d]">
           This permanently locks your account, purges your stored images, and deletes all saved

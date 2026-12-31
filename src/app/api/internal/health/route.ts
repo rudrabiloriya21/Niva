@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { getServerEnv } from "@/lib/env";
+import { getAdminDb, isFirebaseAdminConfigured } from "@/lib/firebase/admin";
 import { verifyBearerSecret } from "@/lib/security/timing";
-import { createAdminSupabaseClient } from "@/lib/supabase/admin";
 
 export const runtime = "nodejs";
 
@@ -9,37 +9,20 @@ export async function GET(request: Request) {
   const env = getServerEnv();
   const isDetailed = verifyBearerSecret(request.headers.get("Authorization"), env.cronSecret);
 
-  if (!isDetailed) {
-    return NextResponse.json({ ok: true, service: "niva" });
+  if (!isDetailed || !isFirebaseAdminConfigured()) {
+    return NextResponse.json({ ok: true, service: "niva", backend: "firebase" });
   }
 
-  const admin = createAdminSupabaseClient();
-  const tenMinAgo = new Date(Date.now() - 10 * 60_000).toISOString();
-  const fiveMinAgo = new Date(Date.now() - 5 * 60_000).toISOString();
-
-  const [overdueRes, stuckRes, deletionsRes, providersRes] = await Promise.all([
-    admin
-      .from("notifications")
-      .select("id", { count: "exact", head: true })
-      .in("status", ["scheduled", "retry_pending"])
-      .lt("scheduled_for", tenMinAgo),
-    admin
-      .from("items")
-      .select("id", { count: "exact", head: true })
-      .eq("status", "processing")
-      .lt("processing_started_at", fiveMinAgo),
-    admin
-      .from("deletion_requests")
-      .select("id", { count: "exact", head: true })
-      .not("status", "in", "(completed)"),
-    admin.from("ai_provider_state").select("provider_name, state, consecutive_failures, open_until, last_error_code"),
+  const db = getAdminDb();
+  const [providersSnap, deletionsSnap] = await Promise.all([
+    db.collection("ai_provider_state").get(),
+    db.collection("deletion_requests").where("status", "!=", "completed").get(),
   ]);
 
   return NextResponse.json({
     ok: true,
-    overdue_notifications: overdueRes.count ?? 0,
-    stuck_processing_items: stuckRes.count ?? 0,
-    pending_or_failed_deletions: deletionsRes.count ?? 0,
-    ai_providers: providersRes.data ?? [],
+    backend: "firebase",
+    pending_or_failed_deletions: deletionsSnap.size,
+    ai_providers: providersSnap.docs.map((d) => d.data()),
   });
 }

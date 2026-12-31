@@ -1,16 +1,11 @@
 import { redirect } from "next/navigation";
 import { AppShell } from "@/components/layout/app-shell";
-import { createServerSupabaseClient } from "@/lib/supabase/server";
+import { getServerUser } from "@/lib/firebase/server-auth";
 
 export default async function AppLayout({ children }: { children: React.ReactNode }) {
-  const supabase = await createServerSupabaseClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-
+  const user = await getServerUser();
   if (!user) {
     redirect("/login");
   }
-
-  return <AppShell userEmail={user.email}>{children}</AppShell>;
+  return <AppShell userEmail={user.email ?? undefined}>{children}</AppShell>;
 }

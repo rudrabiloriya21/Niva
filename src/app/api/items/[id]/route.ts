@@ -1,62 +1,52 @@
 import { NextResponse } from "next/server";
-import { SIGNED_URL_TTL_SECONDS, STORAGE_BUCKET } from "@/lib/constants";
-import { createServerSupabaseClient } from "@/lib/supabase/server";
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+import { SIGNED_URL_TTL_SECONDS } from "@/lib/constants";
+import { getAdminDb, getAdminStorage } from "@/lib/firebase/admin";
+import { getServerUser } from "@/lib/firebase/server-auth";
 
 export async function GET(
   _request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
   const { id } = await context.params;
-  if (!UUID_RE.test(id)) {
-    return NextResponse.json({ error: "Invalid item ID." }, { status: 400 });
-  }
-
-  const supabase = await createServerSupabaseClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getServerUser();
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
-  const { data: item } = await supabase
-    .from("items")
-    .select(
-      "id, title, source_type, status, mime_type, file_size_bytes, image_width, image_height, storage_path, raw_text, error_code, error_message, captured_at, created_at"
-    )
-    .eq("id", id)
-    .eq("user_id", user.id)
-    .maybeSingle();
+  const db = getAdminDb();
+  const itemSnap = await db.collection("items").doc(id).get();
+  if (!itemSnap.exists || itemSnap.data()?.user_id !== user.uid) {
+    return NextResponse.json({ error: "Not found" }, { status: 404 });
+  }
+  const item = itemSnap.data()!;
 
-  if (!item) return NextResponse.json({ error: "Not found" }, { status: 404 });
-
-  const [{ data: extracted }, { data: actions }] = await Promise.all([
-    supabase
-      .from("extracted_data")
-      .select("*")
-      .eq("item_id", id)
-      .eq("user_id", user.id)
-      .maybeSingle(),
-    supabase
-      .from("actions")
-      .select("*")
-      .eq("source_item_id", id)
-      .eq("user_id", user.id)
-      .order("created_at", { ascending: true }),
+  const [extSnap, actionsSnap] = await Promise.all([
+    db.collection("extracted_data").doc(id).get(),
+    db
+      .collection("actions")
+      .where("user_id", "==", user.uid)
+      .where("source_item_id", "==", id)
+      .get(),
   ]);
 
   let signedUrl: string | null = null;
   if (item.storage_path) {
-    const { data: signed } = await supabase.storage
-      .from(STORAGE_BUCKET)
-      .createSignedUrl(item.storage_path, SIGNED_URL_TTL_SECONDS);
-    signedUrl = signed?.signedUrl ?? null;
+    try {
+      const [url] = await getAdminStorage()
+        .bucket()
+        .file(item.storage_path)
+        .getSignedUrl({
+          action: "read",
+          expires: Date.now() + SIGNED_URL_TTL_SECONDS * 1000,
+        });
+      signedUrl = url;
+    } catch {
+      signedUrl = null;
+    }
   }
 
   return NextResponse.json({
     item,
-    extracted: extracted ?? null,
-    actions: actions ?? [],
+    extracted: extSnap.exists ? extSnap.data() : null,
+    actions: actionsSnap.docs.map((d) => d.data()),
     signedUrl,
   });
 }
@@ -66,31 +56,21 @@ export async function DELETE(
   context: { params: Promise<{ id: string }> }
 ) {
   const { id } = await context.params;
-  if (!UUID_RE.test(id)) {
-    return NextResponse.json({ error: "Invalid item ID." }, { status: 400 });
-  }
-
-  const supabase = await createServerSupabaseClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getServerUser();
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
-  const { data: item } = await supabase
-    .from("items")
-    .select("id, storage_path")
-    .eq("id", id)
-    .eq("user_id", user.id)
-    .maybeSingle();
+  const db = getAdminDb();
+  const itemRef = db.collection("items").doc(id);
+  const itemSnap = await itemRef.get();
+  if (!itemSnap.exists || itemSnap.data()?.user_id !== user.uid) {
+    return NextResponse.json({ error: "Not found" }, { status: 404 });
+  }
 
-  if (!item) return NextResponse.json({ error: "Not found" }, { status: 404 });
-
-  // Delete Storage object first so DB deletion cannot silently orphan private files
-  if (item.storage_path) {
-    const { error: rmError } = await supabase.storage
-      .from(STORAGE_BUCKET)
-      .remove([item.storage_path]);
-    if (rmError) {
+  const storagePath = itemSnap.data()?.storage_path as string | null;
+  if (storagePath) {
+    try {
+      await getAdminStorage().bucket().file(storagePath).delete({ ignoreNotFound: true });
+    } catch {
       return NextResponse.json(
         { error: "Could not remove stored image. Please try again." },
         { status: 500 }
@@ -98,15 +78,10 @@ export async function DELETE(
     }
   }
 
-  const { error: delError } = await supabase
-    .from("items")
-    .delete()
-    .eq("id", id)
-    .eq("user_id", user.id);
-
-  if (delError) {
-    return NextResponse.json({ error: "Could not delete item." }, { status: 500 });
-  }
+  const batch = db.batch();
+  batch.delete(db.collection("extracted_data").doc(id));
+  batch.delete(itemRef);
+  await batch.commit();
 
   return NextResponse.json({ ok: true });
 }

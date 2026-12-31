@@ -1,17 +1,16 @@
 import "server-only";
 
 export function getPublicEnv() {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-  if (!url || !anonKey) {
-    throw new Error(
-      "Missing NEXT_PUBLIC_SUPABASE_URL or NEXT_PUBLIC_SUPABASE_ANON_KEY"
-    );
-  }
   return {
     appUrl: process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000",
-    supabaseUrl: url,
-    supabaseAnonKey: anonKey,
+    firebaseProjectId:
+      process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID ??
+      process.env.FIREBASE_PROJECT_ID ??
+      "niva-e5471",
+    firebaseStorageBucket:
+      process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET ??
+      process.env.FIREBASE_STORAGE_BUCKET ??
+      "niva-e5471.firebasestorage.app",
     vapidPublicKey: process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY ?? "",
   };
 }
@@ -20,7 +19,7 @@ export function getServerEnv() {
   const pub = getPublicEnv();
   return {
     ...pub,
-    serviceRoleKey: process.env.SUPABASE_SERVICE_ROLE_KEY ?? "",
+    firebaseServiceAccountJson: process.env.FIREBASE_SERVICE_ACCOUNT_JSON ?? "",
     enableServerOcr: process.env.ENABLE_SERVER_OCR === "true",
     aiProviderOrder: (process.env.AI_PROVIDER_ORDER ?? "cloudflare,groq,deterministic")
       .split(",")

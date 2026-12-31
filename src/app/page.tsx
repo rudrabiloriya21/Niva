@@ -1,29 +1,20 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { ArrowRight, BellRing, CheckCircle2, ShieldCheck, Sparkles } from "lucide-react";
-import { createServerSupabaseClient } from "@/lib/supabase/server";
+import { getServerUser } from "@/lib/firebase/server-auth";
 
 export default async function LandingPage() {
-  try {
-    const supabase = await createServerSupabaseClient();
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-    if (user) redirect("/home");
-  } catch {
-    // Env may not be configured yet during initial local preview
-  }
+  const user = await getServerUser();
+  if (user) redirect("/home");
 
   return (
     <div className="min-h-screen bg-[var(--background)] text-[var(--foreground)]">
       <header className="mx-auto flex max-w-5xl items-center justify-between px-6 py-5">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent)] text-white font-semibold shadow-sm">
+          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent)] font-semibold text-white shadow-sm">
             N
           </div>
-          <div>
-            <span className="text-lg font-semibold tracking-tight">Niva</span>
-          </div>
+          <span className="text-lg font-semibold tracking-tight">Niva</span>
         </div>
         <div className="flex items-center gap-3">
           <Link

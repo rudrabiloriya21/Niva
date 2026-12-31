@@ -1,7 +1,9 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { ACTION_TYPES } from "@/lib/constants";
-import { createServerSupabaseClient } from "@/lib/supabase/server";
+import { getAdminDb } from "@/lib/firebase/admin";
+import { approveActionAndSchedule } from "@/lib/firebase/ops";
+import { getServerUser } from "@/lib/firebase/server-auth";
 
 const CreateActionSchema = z.object({
   title: z.string().min(1).max(200),
@@ -10,14 +12,11 @@ const CreateActionSchema = z.object({
   priority: z.enum(["low", "normal", "high"]).default("normal"),
   remind_at: z.string().datetime({ offset: true }).nullable().optional(),
   due_at: z.string().datetime({ offset: true }).nullable().optional(),
-  source_item_id: z.string().uuid().nullable().optional(),
+  source_item_id: z.string().min(1).max(128).nullable().optional(),
 });
 
 export async function POST(request: Request) {
-  const supabase = await createServerSupabaseClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getServerUser();
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   let rawBody: unknown;
@@ -33,41 +32,34 @@ export async function POST(request: Request) {
   }
 
   const input = parsed.data;
-  const { data: created, error } = await supabase
-    .from("actions")
-    .insert({
-      user_id: user.id,
-      source_item_id: input.source_item_id ?? null,
-      action_type: input.action_type,
-      title: input.title.trim(),
-      description: input.description ?? null,
-      priority: input.priority,
-      status: "suggested",
-      due_at: input.due_at ?? null,
-      remind_at: input.remind_at ?? null,
-    })
-    .select("*")
-    .single();
+  const db = getAdminDb();
+  const ref = db.collection("actions").doc();
+  const now = new Date().toISOString();
 
-  if (error || !created) {
-    return NextResponse.json({ error: "Could not create reminder." }, { status: 500 });
-  }
+  await ref.set({
+    id: ref.id,
+    user_id: user.uid,
+    source_item_id: input.source_item_id ?? null,
+    action_type: input.action_type,
+    title: input.title.trim(),
+    description: input.description ?? null,
+    priority: input.priority,
+    status: "suggested",
+    due_at: input.due_at ?? null,
+    remind_at: input.remind_at ?? null,
+    schedule_version: 0,
+    created_at: now,
+    updated_at: now,
+  });
 
-  // Approve & schedule atomically so a notification row is created if remind_at is set
-  const { data: scheduled, error: schedErr } = await supabase.rpc(
-    "approve_action_and_schedule",
-    {
-      p_action_id: created.id,
-      p_title: created.title,
-      p_description: created.description,
-      p_remind_at: input.remind_at ?? null,
-      p_due_at: input.due_at ?? null,
-    }
-  );
-
-  if (schedErr) {
-    return NextResponse.json({ action: created });
-  }
+  const scheduled = await approveActionAndSchedule({
+    userId: user.uid,
+    actionId: ref.id,
+    title: input.title.trim(),
+    description: input.description ?? null,
+    remindAt: input.remind_at ?? null,
+    dueAt: input.due_at ?? null,
+  });
 
   return NextResponse.json({ action: scheduled }, { status: 201 });
 }

@@ -3,9 +3,11 @@
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useState } from "react";
+import { signInWithEmailAndPassword } from "firebase/auth";
 import { toast } from "sonner";
 import { Loader2 } from "lucide-react";
-import { createBrowserSupabaseClient } from "@/lib/supabase/client";
+import { GoogleSignInButton } from "@/components/auth/google-sign-in-button";
+import { auth } from "@/lib/firebase/client";
 
 function LoginForm() {
   const router = useRouter();
@@ -24,19 +26,22 @@ function LoginForm() {
     e.preventDefault();
     setLoading(true);
     try {
-      const supabase = createBrowserSupabaseClient();
-      const { error } = await supabase.auth.signInWithPassword({
-        email: email.trim(),
-        password,
+      const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
+      const idToken = await cred.user.getIdToken();
+      const res = await fetch("/api/auth/session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ idToken }),
       });
-      if (error) {
-        toast.error(error.message);
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        toast.error(err.error ?? "Could not start your session.");
         return;
       }
       router.replace(safeNext);
       router.refresh();
     } catch {
-      toast.error("Unable to sign in right now.");
+      toast.error("Invalid email or password.");
     } finally {
       setLoading(false);
     }
@@ -49,7 +54,17 @@ function LoginForm() {
         Sign in to check your reminders and captured documents.
       </p>
 
-      <form onSubmit={handleSubmit} className="mt-6 space-y-4">
+      <div className="mt-6">
+        <GoogleSignInButton nextPath={safeNext} />
+      </div>
+
+      <div className="my-5 flex items-center gap-3">
+        <div className="h-px flex-1 bg-[var(--border)]" />
+        <span className="text-xs text-[var(--muted-foreground)]">or with email</span>
+        <div className="h-px flex-1 bg-[var(--border)]" />
+      </div>
+
+      <form onSubmit={handleSubmit} className="space-y-4">
         <div>
           <label htmlFor="email" className="block text-sm font-medium">
             Email

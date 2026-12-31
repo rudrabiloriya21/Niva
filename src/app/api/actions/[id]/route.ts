@@ -1,8 +1,8 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { createServerSupabaseClient } from "@/lib/supabase/server";
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+import { getAdminDb } from "@/lib/firebase/admin";
+import { transitionAction } from "@/lib/firebase/ops";
+import { getServerUser } from "@/lib/firebase/server-auth";
 
 const PatchActionSchema = z.object({
   status: z.enum(["completed", "dismissed", "pending"]),
@@ -14,14 +14,7 @@ export async function PATCH(
   context: { params: Promise<{ id: string }> }
 ) {
   const { id } = await context.params;
-  if (!UUID_RE.test(id)) {
-    return NextResponse.json({ error: "Invalid action ID." }, { status: 400 });
-  }
-
-  const supabase = await createServerSupabaseClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getServerUser();
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   let rawBody: unknown;
@@ -36,16 +29,13 @@ export async function PATCH(
     return NextResponse.json({ error: "Invalid status update." }, { status: 400 });
   }
 
-  const { data: action, error } = await supabase.rpc("transition_action", {
-    p_action_id: id,
-    p_new_status: parsed.data.status,
-    p_remind_at: parsed.data.remind_at ?? null,
-  });
-
-  if (error || !action) {
-    return NextResponse.json({ error: "Action not found." }, { status: 404 });
-  }
-
+  const action = await transitionAction(
+    user.uid,
+    id,
+    parsed.data.status,
+    parsed.data.remind_at ?? null
+  );
+  if (!action) return NextResponse.json({ error: "Action not found." }, { status: 404 });
   return NextResponse.json({ action });
 }
 
@@ -54,25 +44,26 @@ export async function DELETE(
   context: { params: Promise<{ id: string }> }
 ) {
   const { id } = await context.params;
-  if (!UUID_RE.test(id)) {
-    return NextResponse.json({ error: "Invalid action ID." }, { status: 400 });
-  }
-
-  const supabase = await createServerSupabaseClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getServerUser();
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
-  const { error } = await supabase
-    .from("actions")
-    .delete()
-    .eq("id", id)
-    .eq("user_id", user.id);
-
-  if (error) {
-    return NextResponse.json({ error: "Could not delete reminder." }, { status: 500 });
+  const db = getAdminDb();
+  const ref = db.collection("actions").doc(id);
+  const snap = await ref.get();
+  if (!snap.exists || snap.data()?.user_id !== user.uid) {
+    return NextResponse.json({ error: "Not found" }, { status: 404 });
   }
+
+  const notifs = await db
+    .collection("notifications")
+    .where("user_id", "==", user.uid)
+    .where("action_id", "==", id)
+    .get();
+
+  const batch = db.batch();
+  for (const n of notifs.docs) batch.delete(n.ref);
+  batch.delete(ref);
+  await batch.commit();
 
   return NextResponse.json({ ok: true });
 }

@@ -2,8 +2,9 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
+import { signOut } from "firebase/auth";
 import { Home, Inbox, LogOut, PlusCircle, Settings } from "lucide-react";
-import { createBrowserSupabaseClient } from "@/lib/supabase/client";
+import { auth } from "@/lib/firebase/client";
 import { cn } from "@/lib/utils";
 
 const NAV_ITEMS = [
@@ -24,8 +25,8 @@ export function AppShell({
   const router = useRouter();
 
   async function handleSignOut() {
-    const supabase = createBrowserSupabaseClient();
-    await supabase.auth.signOut();
+    await signOut(auth).catch(() => {});
+    await fetch("/api/auth/session", { method: "DELETE" });
     router.replace("/login");
     router.refresh();
   }
