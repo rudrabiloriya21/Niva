@@ -7,7 +7,7 @@ import { signInWithEmailAndPassword } from "firebase/auth";
 import { toast } from "sonner";
 import { Loader2 } from "lucide-react";
 import { GoogleSignInButton } from "@/components/auth/google-sign-in-button";
-import { auth } from "@/lib/firebase/client";
+import { getFirebaseAuth } from "@/lib/firebase/client";
 
 function LoginForm() {
   const router = useRouter();
@@ -26,7 +26,7 @@ function LoginForm() {
     e.preventDefault();
     setLoading(true);
     try {
-      const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
+      const cred = await signInWithEmailAndPassword(getFirebaseAuth(), email.trim(), password);
       const idToken = await cred.user.getIdToken();
       const res = await fetch("/api/auth/session", {
         method: "POST",

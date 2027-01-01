@@ -7,7 +7,7 @@ import { createUserWithEmailAndPassword, updateProfile } from "firebase/auth";
 import { toast } from "sonner";
 import { Loader2 } from "lucide-react";
 import { GoogleSignInButton } from "@/components/auth/google-sign-in-button";
-import { auth } from "@/lib/firebase/client";
+import { getFirebaseAuth } from "@/lib/firebase/client";
 
 export default function SignupPage() {
   const router = useRouter();
@@ -24,7 +24,7 @@ export default function SignupPage() {
     }
     setLoading(true);
     try {
-      const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
+      const cred = await createUserWithEmailAndPassword(getFirebaseAuth(), email.trim(), password);
       if (fullName.trim()) {
         await updateProfile(cred.user, { displayName: fullName.trim() });
       }

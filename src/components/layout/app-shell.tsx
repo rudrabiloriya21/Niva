@@ -4,7 +4,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { signOut } from "firebase/auth";
 import { Home, Inbox, LogOut, PlusCircle, Settings } from "lucide-react";
-import { auth } from "@/lib/firebase/client";
+import { getFirebaseAuth } from "@/lib/firebase/client";
 import { cn } from "@/lib/utils";
 
 const NAV_ITEMS = [
@@ -25,7 +25,7 @@ export function AppShell({
   const router = useRouter();
 
   async function handleSignOut() {
-    await signOut(auth).catch(() => {});
+    await signOut(getFirebaseAuth()).catch(() => {});
     await fetch("/api/auth/session", { method: "DELETE" });
     router.replace("/login");
     router.refresh();

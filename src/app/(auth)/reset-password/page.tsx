@@ -6,7 +6,7 @@ import { useState } from "react";
 import { updatePassword } from "firebase/auth";
 import { toast } from "sonner";
 import { Loader2 } from "lucide-react";
-import { auth } from "@/lib/firebase/client";
+import { getFirebaseAuth } from "@/lib/firebase/client";
 
 export default function ResetPasswordPage() {
   const router = useRouter();
@@ -19,13 +19,14 @@ export default function ResetPasswordPage() {
       toast.error("Password must be at least 8 characters.");
       return;
     }
-    if (!auth.currentUser) {
+    const firebaseAuth = getFirebaseAuth();
+    if (!firebaseAuth.currentUser) {
       toast.error("Please open the reset link sent to your email.");
       return;
     }
     setLoading(true);
     try {
-      await updatePassword(auth.currentUser, password);
+      await updatePassword(firebaseAuth.currentUser, password);
       toast.success("Password updated.");
       router.replace("/home");
     } catch {

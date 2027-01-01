@@ -5,7 +5,7 @@ import { useState } from "react";
 import { signInWithPopup } from "firebase/auth";
 import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
-import { auth, googleProvider } from "@/lib/firebase/client";
+import { getFirebaseAuth, getGoogleProvider } from "@/lib/firebase/client";
 
 export function GoogleSignInButton({
   nextPath = "/home",
@@ -20,7 +20,7 @@ export function GoogleSignInButton({
   async function handleGoogleSignIn() {
     setLoading(true);
     try {
-      const cred = await signInWithPopup(auth, googleProvider);
+      const cred = await signInWithPopup(getFirebaseAuth(), getGoogleProvider());
       const idToken = await cred.user.getIdToken();
 
       const res = await fetch("/api/auth/session", {

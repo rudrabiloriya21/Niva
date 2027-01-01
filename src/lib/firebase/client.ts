@@ -1,8 +1,8 @@
 "use client";
 
-import { getApp, getApps, initializeApp } from "firebase/app";
-import { getAuth, GoogleAuthProvider } from "firebase/auth";
-import { getFirestore } from "firebase/firestore";
+import { getApp, getApps, initializeApp, type FirebaseApp } from "firebase/app";
+import { getAuth, GoogleAuthProvider, type Auth } from "firebase/auth";
+import { getFirestore, type Firestore } from "firebase/firestore";
 import { getAnalytics, isSupported } from "firebase/analytics";
 
 const firebaseConfig = {
@@ -15,11 +15,36 @@ const firebaseConfig = {
   measurementId: process.env.NEXT_PUBLIC_FIREBASE_MEASUREMENT_ID,
 };
 
-export const firebaseApp = getApps().length ? getApp() : initializeApp(firebaseConfig);
-export const auth = getAuth(firebaseApp);
-export const db = getFirestore(firebaseApp);
-export const googleProvider = new GoogleAuthProvider();
-googleProvider.setCustomParameters({ prompt: "select_account" });
+let cachedApp: FirebaseApp | null = null;
+let cachedAuth: Auth | null = null;
+let cachedDb: Firestore | null = null;
+let cachedGoogleProvider: GoogleAuthProvider | null = null;
+
+export function getFirebaseApp(): FirebaseApp {
+  if (cachedApp) return cachedApp;
+  cachedApp = getApps().length ? getApp() : initializeApp(firebaseConfig);
+  return cachedApp;
+}
+
+export function getFirebaseAuth(): Auth {
+  if (cachedAuth) return cachedAuth;
+  cachedAuth = getAuth(getFirebaseApp());
+  return cachedAuth;
+}
+
+export function getFirebaseDb(): Firestore {
+  if (cachedDb) return cachedDb;
+  cachedDb = getFirestore(getFirebaseApp());
+  return cachedDb;
+}
+
+export function getGoogleProvider(): GoogleAuthProvider {
+  if (cachedGoogleProvider) return cachedGoogleProvider;
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: "select_account" });
+  cachedGoogleProvider = provider;
+  return provider;
+}
 
 let analyticsPromise: Promise<unknown> | null = null;
 export function initFirebaseAnalytics() {
@@ -27,7 +52,7 @@ export function initFirebaseAnalytics() {
   if (!firebaseConfig.measurementId) return;
   if (!analyticsPromise) {
     analyticsPromise = isSupported()
-      .then((ok) => (ok ? getAnalytics(firebaseApp) : null))
+      .then((ok) => (ok ? getAnalytics(getFirebaseApp()) : null))
       .catch(() => null);
   }
 }

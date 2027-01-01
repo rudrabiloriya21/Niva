@@ -5,7 +5,7 @@ import { useState } from "react";
 import { sendPasswordResetEmail } from "firebase/auth";
 import { toast } from "sonner";
 import { CheckCircle2, Loader2 } from "lucide-react";
-import { auth } from "@/lib/firebase/client";
+import { getFirebaseAuth } from "@/lib/firebase/client";
 
 export default function ForgotPasswordPage() {
   const [email, setEmail] = useState("");
@@ -16,7 +16,7 @@ export default function ForgotPasswordPage() {
     e.preventDefault();
     setLoading(true);
     try {
-      await sendPasswordResetEmail(auth, email.trim());
+      await sendPasswordResetEmail(getFirebaseAuth(), email.trim());
       setSent(true);
     } catch {
       toast.error("Could not send reset email. Please check the address.");

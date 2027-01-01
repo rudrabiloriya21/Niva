@@ -7,7 +7,7 @@ import { doc, getDoc } from "firebase/firestore";
 import { toast } from "sonner";
 import { Download, Loader2, Shield, Trash2 } from "lucide-react";
 import { PushOptInCard } from "@/components/push/push-opt-in-card";
-import { auth, db } from "@/lib/firebase/client";
+import { getFirebaseAuth, getFirebaseDb } from "@/lib/firebase/client";
 
 export default function SettingsPage() {
   const router = useRouter();
@@ -18,12 +18,12 @@ export default function SettingsPage() {
   const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (fbUser) => {
+    const unsubscribe = onAuthStateChanged(getFirebaseAuth(), (fbUser) => {
       if (!fbUser) {
         setLoading(false);
         return;
       }
-      getDoc(doc(db, "profiles", fbUser.uid))
+      getDoc(doc(getFirebaseDb(), "profiles", fbUser.uid))
         .then((snap) => {
           if (!snap.exists()) return;
           const p = snap.data();
@@ -79,7 +79,7 @@ export default function SettingsPage() {
         return;
       }
       toast.success(json.message ?? "Your account has been deleted.");
-      await signOut(auth).catch(() => {});
+      await signOut(getFirebaseAuth()).catch(() => {});
       router.replace("/");
     } finally {
       setDeleting(false);
