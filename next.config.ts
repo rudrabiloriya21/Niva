@@ -1,7 +1,7 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  serverExternalPackages: ["sharp", "web-push", "tesseract.js"],
+  serverExternalPackages: ["sharp", "web-push", "tesseract.js", "firebase-admin"],
   turbopack: {
     rules: {
       "*.css": {

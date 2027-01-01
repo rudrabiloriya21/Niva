@@ -30,8 +30,15 @@ export function GoogleSignInButton({
       });
 
       if (!res.ok) {
-        const err = (await res.json().catch(() => ({}))) as { error?: string };
-        toast.error(err.error ?? "Could not start your session.");
+        const text = await res.text().catch(() => "");
+        let message = `Could not start your session (HTTP ${res.status}).`;
+        try {
+          const err = JSON.parse(text) as { error?: string };
+          if (err.error) message = err.error;
+        } catch {
+          // non-JSON 500/404 from host
+        }
+        toast.error(message);
         return;
       }
 
