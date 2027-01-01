@@ -24,6 +24,23 @@ export function isFirebaseAdminConfigured(): boolean {
 
 let cachedApp: App | null = null;
 
+function parseServiceAccountJson(raw: string): Record<string, unknown> {
+  let cleaned = raw.trim();
+  // Strip accidental wrapping single/double quotes from .env paste
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  const parsed = JSON.parse(cleaned) as Record<string, unknown>;
+  // Normalize literal "\\n" inside private_key if escaped twice
+  if (typeof parsed.private_key === "string") {
+    parsed.private_key = parsed.private_key.replace(/\\n/g, "\n");
+  }
+  return parsed;
+}
+
 export function getFirebaseAdminApp(): App {
   if (cachedApp) return cachedApp;
   if (getApps().length > 0) {
@@ -33,7 +50,7 @@ export function getFirebaseAdminApp(): App {
 
   const env = getServerEnv();
   if (env.firebaseServiceAccountJson.trim()) {
-    const parsed = JSON.parse(env.firebaseServiceAccountJson);
+    const parsed = parseServiceAccountJson(env.firebaseServiceAccountJson);
     cachedApp = initializeApp({
       credential: cert(parsed),
       projectId: env.firebaseProjectId,
